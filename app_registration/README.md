@@ -120,3 +120,9 @@ from registration import fetch_robot_name
 `deadline` 是与注入 `clock` 同一时间域的**绝对**截止时间。transport 一次只发送一个请求，必须自行遵守 deadline/cancel、不得重试，抛 `TransportCancelled`、`TransportTimeout`（或 `TimeoutError`）或普通传输异常。注册函数会在调用返回后复核预算/取消并安全包装异常，但不会另起线程强杀自定义 transport。自定义 sleep 必须遵守 deadline/cancel；返回过早时会继续等待，不提前 poll。
 
 测试覆盖 STREAM/HTTPS、所有中间与终态、模式及响应校验、重复状态、首轮等待与串行请求、取消/超时/TTL、二维码与状态回调及 awaitable 拒绝、无重试和不确定结果、凭据/错误/cause 脱敏、机器人名称（`settings` JSON 字符串往返与 UTF-16 长度边界、`robot_name` 解析/忽略/类型校验、CLI 打印名称但不打印密钥）、欢迎语（顶层字段往返、按码点计数的 499/500 边界、空白/类型校验、begin 业务错误不重试）、`Credentials.device_code` 的携带与脱敏、`fetch_robot_name`（恰一次 poll 与精确请求体、各状态分支、凭据丢弃、零请求与错误分类、无重试）、CLI 输出欢迎语和改名后的名称但不打印密钥或 device code、真实 transport 的 TLS/POST 配置、禁止重定向、响应上限、socket shutdown 和不可中断 DNS 的收尾行为。HTTP 测试替换底层连接，不产生真实 DNS 或网络请求。
+
+## 验证范围
+
+- **离线**：自动化测试与 `--mock` 全部通过，不访问真实接口。
+- **线上冒烟（2026-11-27，未扫码）**：直接调用本实现，用真实网络走通了 init、带机器人名称与欢迎语的 begin、首次 poll 返回 `WAITING`，随后取消；没有创建应用，也没有发送欢迎语。线上返回的验证链接为 HTTPS，域名 `open-dev.dingtalk.com`，带预填的 `robotName` 参数。
+- **未实测**：扫码之后的 `SUCCESS` 响应与 `robot_name` 的真实返回、`welcome_message` 的实际发送、device code 的真实有效期、注册后的名称查询、HTTPS 模式的 begin，以及请求在途时被中断的取消。
