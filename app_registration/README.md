@@ -125,4 +125,5 @@ from registration import fetch_robot_name
 
 - **离线**：自动化测试与 `--mock` 全部通过，不访问真实接口。
 - **线上冒烟（2026-11-27，未扫码）**：直接调用本实现，用真实网络走通了 init、带机器人名称与欢迎语的 begin、首次 poll 返回 `WAITING`，随后取消；没有创建应用，也没有发送欢迎语。线上返回的验证链接为 HTTPS，域名 `open-dev.dingtalk.com`，带预填的 `robotName` 参数。
-- **未实测**：扫码之后的 `SUCCESS` 响应与 `robot_name` 的真实返回、`welcome_message` 的实际发送、device code 的真实有效期、注册后的名称查询、HTTPS 模式的 begin，以及请求在途时被中断的取消。
+- **真实注册（2026-11-27，Node.js 实现，连接已有应用）**：用户扫码并选择连接一个已有应用后，状态依次为 `WAITING → SCANNED → SUCCESS`；`SUCCESS` 响应里的凭据、`mode`、各项 ID 和 `robot_name` 被正确解析，`robot_name` 是该已有机器人的生效名称而不是预填名称；注册后用 device code 查询当前名称，返回的也是这个名称。其余三种语言没有各自再做真实注册。
+- **未实测**：新建应用这条路径（`CREATING`、`PUBLISHING` 等状态，以及预填名称成为新机器人的名称）、`welcome_message` 的实际发送效果、device code 过期后的真实表现、HTTPS 模式的 begin，以及请求在途时被中断的取消。
