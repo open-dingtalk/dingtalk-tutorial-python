@@ -19,6 +19,7 @@
 - 正常轮询先等待 interval 秒，再发送第一次 poll；每次请求完成后再等间隔。单会话无并发 poll。状态变化时调用状态回调，允许中间态重复和 SELECTING→CREATING。
 - 中间态：WAITING、SCANNED、CREATING、SELECTING、PUBLISHING、APPROVING；终态：SUCCESS、FAIL、EXPIRED。未知状态报 PROTOCOL_ERROR。
 - SUCCESS 必须有非空字符串 client_id/client_secret。agent_id/robot_code/unified_app_id 若提供必须为字符串，不从其他字段猜值，不数值化 ID。
+- SUCCESS 还可带 user_id、corp_id：分别为完成授权操作的用户 staffId 和应用所属组织 corpId。若提供则必须为字符串；缺失或 JSON null 视为未提供，四语言结果中保持未设置/空值；其它类型报 PROTOCOL_ERROR。字段来自服务端，不从 device_code 或其他字段推导。它们不是密钥，可用于定位当前授权用户和组织，但不得替代权限页的操作者身份校验。
 - mode 缺失只在请求 STREAM 时补 STREAM；请求 HTTPS 却缺失 mode，或返回模式与请求不一致，报 PROTOCOL_ERROR。
 - SUCCESS 校验完成后才通知成功并返回结果；FAIL/EXPIRED 通知对应状态后抛专用错误。超时和取消不伪造服务端状态。
 - 默认总超时两小时（有限），单请求超时 15 秒；用户可设置更短或更长总预算，但 begin 后实际截止时间取总预算与 device TTL 的较早者。内部用单调时钟，展示用墙钟。
@@ -27,7 +28,10 @@
 - 首版为简洁且保守的参考实现：不自动重试任何 HTTP/业务错误，包括 poll；遇到传输错误停止。init/begin 结果不确定分别报 INIT_OUTCOME_UNKNOWN/BEGIN_OUTCOME_UNKNOWN，不自动重发或重新注册。poll 错误也不得触发 init/begin。后续可单独加入有契约依据的 poll 重试。
 - 响应体有上限（建议 1 MiB），HTTP 重定向不自动跟随，避免会话码被转发。异常不附原始异常 cause/body/URL/secret。
 - 若 callback 失败或本地取消/超时，不代表服务端应用创建、发布、审批已经撤销。没有服务端取消接口。
-- 返回凭据不得自动打印、写盘或连接消息通道。除在显式选择 --run 后将验证链接展示给当前个人终端用户外，示例仅输出状态、固定说明与安全错误；验证链接不可转发或采集为日志，服务端集成应替换为私有 UI。机器人名称不是密钥，示例完成时可以展示服务端返回的名称；device code 不得输出。--run 示例不自动发起注册后的名称查询，--mock 示例演示一次（用改名后的模拟名称，标注模拟）。--run 带欢迎语时提示注册成功后文案会发给创建人。Go/Python/Java 的凭据对象默认字符串表示应脱敏；Node 至少提供安全的 JSON/inspect 表示。
+- 提供权限补充引导链接构造函数：固定 `https://open-dev.dingtalk.com/page/scope`，参数仅 `clientId` 与可选 `source`，各语言均使用标准 URL query 编码。clientId 空白报 INVALID_OPTIONS、零请求；source 为 null/未提供时省略，提供时必须是字符串并保留其值（空白字符串显式传入时可保留为空值，不代替平台推断来源）。链接只定位已有应用和来源，不携带 scope 清单、device code、密钥或操作者身份；不发起网络请求，不自动打开页面，不授予任何权限。scope 清单由页面按平台默认权限集、已授权和在途项实时计算。仅覆盖企业内部应用；操作者需登录应用所属企业，并具备应用管理员、所有者或协作者身份。
+- 注册支持可选 `onScopeGrantReady` 回调：仅成功结果完整校验且原状态回调成功之后调用，参数包含 `clientId`、`source`（仅当原注册传入时提供）、`url`（scope 引导链接）。不引入任意 scopes 参数或自动授权副作用。回调异常为 CALLBACK_ERROR，注册结果不返回；注册侧 source 必须是字符串，空白仍可注册但不生成误导性链接。没有提供回调时不影响注册行为。该回调只是注册成功后的引导入口，不是“已补充权限”的凭据；宿主也可对任意已有企业内部应用直接调用链接构造函数，无需重新注册。
+- 提供权限不足的接入点：老 OAPI `errcode=60011`、新 API 的 `Forbidden.AccessDenied.AccessTokenPermissionDenied`（HTTP 403）时，可在原始业务错误之外给出 scope 引导链接；不能吞掉原错误。无需在本地穷举缺项。
+除在显式选择 --run 后将验证链接展示给当前个人终端用户外，示例仅输出状态、固定说明与安全错误；验证链接不可转发或采集为日志，服务端集成应替换为私有 UI。机器人名称不是密钥，示例完成时可以展示服务端返回的名称；device code 不得输出。--run 示例不自动发起注册后的名称查询，--mock 示例演示一次（用改名后的模拟名称，标注模拟）。--run 带欢迎语时提示注册成功后文案会发给创建人。Go/Python/Java 的凭据对象默认字符串表示应脱敏；Node 至少提供安全的 JSON/inspect 表示。
 
 ## 错误分类
 

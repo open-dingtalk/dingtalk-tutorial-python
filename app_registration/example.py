@@ -5,7 +5,8 @@ import sys
 import threading
 
 from registration import (
-    RegistrationError, Response, TransportCancelled, TransportTimeout, fetch_robot_name, register_app,
+    RegistrationError, Response, TransportCancelled, TransportTimeout,
+    build_scope_grant_link, fetch_robot_name, register_app,
 )
 
 
@@ -124,6 +125,13 @@ def main(argv=None):
     print(f"注册完成；{name_note}。凭据和 device code 仅在返回对象中，不打印、不写盘、不自动连接消息通道。")
     if welcome:
         print(f"自定义欢迎语：{welcome}" + ("（模拟数据，未发送）" if args.mock else ""))
+    if args.mock:
+        scope_url = build_scope_grant_link(credentials.client_id,
+                                           args.source if args.source and args.source.strip() else None)
+        print("权限补充引导链接（模拟生成，未打开、未授权；仅企业内部应用）：")
+        print(scope_url)
+    else:
+        print("如需补充权限，可在登录应用所属组织后打开权限补充引导链接；本示例未生成、未打开链接，也未授权。")
     if args.mock:
         # Read-only re-poll of the finished session, demonstrating fetch_robot_name.
         # --run never sends this extra request on its own; for a live session call

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from registration import (
     Credentials, HTTPSJSONTransport, MAX_RESPONSE_BYTES, RegistrationError,
     Response, ResponseTooLarge, TransportCancelled, TransportFailure, TransportTimeout,
-    fetch_robot_name, register_app,
+    build_scope_grant_link, fetch_robot_name, register_app,
 )
 
 SECRET = "sensitive-body-secret-nonce-device-code"
@@ -90,6 +90,54 @@ class ScriptTransport:
             self.active = False
 
 
+class ScopeGrantLinkTests(unittest.TestCase):
+    def test_exact_query_encoding_for_client_id_and_source(self):
+        cases = [
+            ("client&=#? 😀", "来源 & 空格😀#?="),
+            ("中文 客户端", "中文 来源"),
+            ("a&b", "x&y"),
+            ("a b", "x y"),
+            ("😀", "🚀"),
+            ("a#b", "x#y"),
+            ("a?b", "x?y"),
+            ("a=b", "x=y"),
+        ]
+        from urllib.parse import urlencode
+        for client_id, source in cases:
+            with self.subTest(client_id=client_id, source=source):
+                expected = ("https://open-dev.dingtalk.com/page/scope?"
+                            + urlencode([("clientId", client_id), ("source", source)]))
+                self.assertEqual(build_scope_grant_link("  " + client_id + "  ", source), expected)
+
+    def test_absent_and_empty_source(self):
+        base = "https://open-dev.dingtalk.com/page/scope?clientId=client-1"
+        self.assertEqual(build_scope_grant_link(" client-1 "), base)
+        self.assertEqual(build_scope_grant_link("client-1", ""), base + "&source=")
+        self.assertEqual(build_scope_grant_link("client-1", "  "), base + "&source=++")
+
+    def test_invalid_arguments_raise_safe_error_without_network(self):
+        for client_id in [None, 1, True, b"client", [], {}, "", "  ", "\t\n", "　"]:
+            with self.subTest(client_id=type(client_id).__name__):
+                with patch("registration.HTTPSJSONTransport.post") as post, \
+                        self.assertRaises(RegistrationError) as caught:
+                    build_scope_grant_link(client_id)
+                self.assertEqual((caught.exception.code, caught.exception.stage),
+                                 ("INVALID_OPTIONS", "validate"))
+                post.assert_not_called()
+        for source in [1, True, b"source", [], {}, object()]:
+            with self.subTest(source=type(source).__name__):
+                with self.assertRaises(RegistrationError) as caught:
+                    build_scope_grant_link("client-1", source)
+                self.assertEqual((caught.exception.code, caught.exception.stage),
+                                 ("INVALID_OPTIONS", "validate"))
+
+    def test_link_has_no_scopes_credentials_or_device_code(self):
+        link = build_scope_grant_link("client-1", "source-1")
+        self.assertNotIn("scope=", link)
+        self.assertNotIn("secret", link)
+        self.assertNotIn("device", link)
+
+
 class RegistrationTests(unittest.TestCase):
     def setup_flow(self, script=None):
         self.clock = Clock()
@@ -161,7 +209,9 @@ class RegistrationTests(unittest.TestCase):
 
         cases = [dict(on_qr_code=None), dict(on_qr_code=async_callback),
                  dict(on_qr_code=AsyncCallable()), dict(on_status=async_callback),
-                 dict(on_status=5), dict(mode="stream"), dict(mode=True),
+                 dict(on_status=5), dict(on_scope_grant_ready=async_callback),
+                 dict(on_scope_grant_ready=AsyncCallable()), dict(on_scope_grant_ready=5),
+                 dict(mode="stream"), dict(mode=True),
                  dict(mode="HTTPS"), dict(mode="STREAM", outgoing_url=""),
                  dict(source=3), dict(timeout=0), dict(timeout=True),
                  dict(timeout=float("nan")), dict(timeout=float("inf")),
@@ -550,6 +600,51 @@ class RegistrationTests(unittest.TestCase):
                 self.assertEqual(self.states, [status])
                 self.assertNotIn(marker, str(error) + repr(error) + str(vars(error)))
 
+    # user_id / corp_id: optional SUCCESS identity context, never inferred.
+
+    def test_success_user_and_corp_ids_returned_and_callbacks_unchanged(self):
+        self.setup_flow([init(), begin(), success(user_id="staff-0001", corp_id="corp-0002")])
+        grants = []
+        result = self.run_flow(source="offline-test", on_scope_grant_ready=grants.append)
+        self.assertEqual((result.user_id, result.corp_id), ("staff-0001", "corp-0002"))
+        self.assertEqual(self.states, ["SUCCESS"])
+        self.assertEqual(set(grants[0]), {"client_id", "source", "url"})
+        for rendered in (str(result), repr(result)):
+            self.assertNotIn("staff-0001", rendered)
+            self.assertNotIn("corp-0002", rendered)
+
+    def test_success_user_and_corp_ids_missing_or_null_are_none(self):
+        cases = [{}, {"user_id": None}, {"corp_id": None},
+                 {"user_id": None, "corp_id": None}]
+        for values in cases:
+            with self.subTest(values=values):
+                self.setup_flow([init(), begin(), success(**values)])
+                result = self.run_flow()
+                self.assertIsNone(result.user_id)
+                self.assertIsNone(result.corp_id)
+
+    def test_success_user_and_corp_ids_wrong_type_are_protocol_error(self):
+        for key in ("user_id", "corp_id"):
+            for value in [123, 1.5, True, False, ["identity"], {"id": "identity"}]:
+                with self.subTest(key=key, value_type=type(value).__name__):
+                    self.setup_flow([init(), begin(), success(**{key: value})])
+                    self.error("PROTOCOL_ERROR", "poll")
+                    self.assertEqual(self.states, [])
+
+    def test_user_and_corp_ids_in_non_success_responses_are_ignored(self):
+        marker = "NOT-EXPOSED-IDENTITY"
+        self.setup_flow([init(), begin(), dict(errcode=0, status="WAITING",
+                                               user_id=marker, corp_id=marker), success()])
+        result = self.run_flow()
+        self.assertIsNone(result.user_id)
+        self.assertIsNone(result.corp_id)
+        for status, code in [("FAIL", "REGISTRATION_FAILED"), ("EXPIRED", "SESSION_EXPIRED")]:
+            with self.subTest(status=status):
+                self.setup_flow([init(), begin(), dict(errcode=0, status=status,
+                                                       user_id=marker, corp_id=marker)])
+                error = self.error(code, "poll")
+                self.assertNotIn(marker, str(error) + repr(error) + str(vars(error)))
+
     # welcome_message: an independent top-level begin field, never inside settings.
 
     def test_welcome_message_is_sent_as_top_level_field(self):
@@ -620,6 +715,91 @@ class RegistrationTests(unittest.TestCase):
                 self.assertEqual([c[0] for c in self.transport.calls],
                                  ["/app/registration/init", "/app/registration/begin"])
 
+    # Scope guidance is a post-success callback, not a grant or credential result.
+
+    def test_scope_callback_receives_success_client_id_url_and_original_source(self):
+        self.setup_flow([init(), begin(), success(client_id=" 中文&client 😀 ")])
+        grants = []
+        self.run_flow(source=" 来源 & #?= ", on_scope_grant_ready=grants.append)
+        self.assertEqual(grants, [{
+            "client_id": " 中文&client 😀 ",
+            "source": " 来源 & #?= ",
+            "url": build_scope_grant_link(" 中文&client 😀 ", " 来源 & #?= "),
+        }])
+        self.assertEqual(set(grants[0]), {"client_id", "source", "url"})
+        self.assertNotIn(SECRET, repr(grants))
+        self.assertNotIn("device_code", grants[0]["url"])
+
+    def test_scope_callback_omitted_keeps_registration_unchanged(self):
+        self.setup_flow()
+        result = self.run_flow(source="offline-test")
+        self.assertIsInstance(result, Credentials)
+        self.assertEqual(self.states, ["SUCCESS"])
+        self.assertEqual(len(self.transport.calls), 3)
+        self.assertEqual(self.transport.calls[0][1], {"source": "offline-test"})
+
+    def test_blank_registration_source_never_calls_scope_callback(self):
+        for source in ["", "   ", "\t\n ", "　"]:
+            with self.subTest(source=source):
+                self.setup_flow()
+                grants = []
+                result = self.run_flow(source=source, on_scope_grant_ready=grants.append)
+                self.assertIsInstance(result, Credentials)
+                self.assertEqual(grants, [])
+                self.assertEqual(self.transport.calls[0][1], {"source": source})
+        self.setup_flow()
+        grants = []
+        self.run_flow(on_scope_grant_ready=grants.append)
+        self.assertEqual(grants, [])
+        self.assertEqual(self.transport.calls[0][1], {})
+
+    def test_scope_callback_runs_once_after_success_status(self):
+        self.setup_flow([init(), begin(), dict(errcode=0, status="WAITING"), success()])
+        events = []
+        self.run_flow(source="test-source",
+                      on_status=lambda status: events.append(("status", status)),
+                      on_scope_grant_ready=lambda grant: events.append(("scope", grant)))
+        self.assertEqual([event[0] for event in events], ["status", "status", "scope"])
+        self.assertEqual(events[0][1], "WAITING")
+        self.assertEqual(events[1][1], "SUCCESS")
+        self.assertEqual(events[2][1]["client_id"], "client-private")
+        self.assertEqual(len(self.transport.calls), 4)
+
+    def test_scope_callback_not_called_before_success_or_after_failed_status_callback(self):
+        self.setup_flow([init(), begin(), dict(errcode=0, status="FAIL")])
+        grants = []
+        self.error("REGISTRATION_FAILED", "poll", source="test", on_scope_grant_ready=grants.append)
+        self.assertEqual(grants, [])
+        self.setup_flow()
+        grants = []
+        self.error("CALLBACK_ERROR", "callback", source="test",
+                   on_status=lambda _: (_ for _ in ()).throw(ValueError(SECRET)),
+                   on_scope_grant_ready=grants.append)
+        self.assertEqual(grants, [])
+
+    def test_scope_callback_exception_and_returned_awaitable_are_sanitized(self):
+        def broken(_grant):
+            raise ValueError(SECRET)
+
+        async def coroutine():
+            pass
+
+        for callback in [broken, lambda _: coroutine()]:
+            with self.subTest(callback=callback.__name__):
+                self.setup_flow()
+                self.error("CALLBACK_ERROR", "callback", source="test",
+                           on_scope_grant_ready=callback)
+                self.assertEqual(self.states, ["SUCCESS"])
+
+    def test_scope_callback_cancellation_and_timeout(self):
+        event = threading.Event()
+        self.setup_flow()
+        self.error("ABORTED", "callback", source="test", cancel_event=event,
+                   on_scope_grant_ready=lambda _: event.set())
+        self.setup_flow()
+        self.error("TIMEOUT", "callback", source="test", timeout=5,
+                   on_scope_grant_ready=lambda _: setattr(self.clock, "now", 105))
+
     # device_code: a session secret carried by the result, redacted by default.
 
     def test_success_result_carries_redacted_device_code(self):
@@ -632,7 +812,8 @@ class RegistrationTests(unittest.TestCase):
             self.assertNotIn("client-private", rendered)
         self.assertEqual([f.name for f in dataclasses.fields(Credentials)],
                          ["client_id", "client_secret", "mode", "device_code",
-                          "agent_id", "robot_code", "unified_app_id", "robot_name"])
+                          "agent_id", "robot_code", "unified_app_id", "robot_name",
+                          "user_id", "corp_id"])
         # Nor does it leak through errors.
         for status, code in [("FAIL", "REGISTRATION_FAILED"), ("EXPIRED", "SESSION_EXPIRED")]:
             with self.subTest(status=status):
@@ -862,7 +1043,7 @@ class HTTPTransportTests(unittest.TestCase):
 
 ECHOED = dict(client_id="client-private", client_secret=SECRET, agent_id="agent-private",
               robot_code="robot-private", unified_app_id="unified-private", mode="STREAM",
-              device_code=DEVICE_CODE)
+              device_code=DEVICE_CODE, user_id="staff-private", corp_id="corp-private")
 
 
 class FetchRobotNameTests(unittest.TestCase):
@@ -884,19 +1065,21 @@ class FetchRobotNameTests(unittest.TestCase):
         self.assertEqual((error.code, error.stage), (code, stage))
         self.assertIsNone(error.__cause__)
         self.assertIsNone(error.__context__)
-        for private in (SECRET, DEVICE_CODE, "client-private", "NOT-A-RESULT"):
+        for private in (SECRET, DEVICE_CODE, "client-private", "staff-private", "corp-private", "NOT-A-RESULT"):
             self.assertNotIn(private, str(error) + repr(error) + str(vars(error)))
         self.assertNotIn(DEVICE_CODE, "".join(traceback.format_exception(error)))
         return error
 
     def test_success_returns_current_name_and_drops_credentials(self):
         names = ["灵跃", " 灵跃 ", '"引号"\\反斜杠\n😀 <tag>&amp;', "MOCK 机器人（已改名）"]
+
         for name in names:
             with self.subTest(name=name[:12]):
                 self.setup([dict(errcode=0, status="SUCCESS", robot_name=name, **ECHOED)])
                 result = self.fetch()
                 self.assertEqual(result, name)  # the current name, as reported, not stripped
-                self.assertNotIn(SECRET, repr(result))
+                for discarded in (SECRET, DEVICE_CODE, "client-private", "staff-private", "corp-private"):
+                    self.assertNotIn(discarded, repr(result))
         # Raw UTF-8 response bytes (not \uXXXX escaped) decode the same way.
         self.setup([Response(200, json.dumps(dict(errcode=0, status="SUCCESS", robot_name="😀 助手", **ECHOED),
                                            ensure_ascii=False).encode("utf-8"))])
@@ -1052,6 +1235,38 @@ class ExampleTests(unittest.TestCase):
         self.assertNotIn(DEVICE_CODE, output.getvalue())
         self.assertNotIn("private-id", output.getvalue())
 
+    def test_mock_scope_link_is_labelled_and_preserves_source_without_credentials(self):
+        import example
+        for argv, expected_query in [(["--mock"], "clientId=offline-client"),
+                                     (["--mock", "--source", " 来源 & #?= "],
+                                      "clientId=offline-client&source=+%E6%9D%A5%E6%BA%90+%26+%23%3F%3D+")]:
+            with self.subTest(argv=argv):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(example.main(argv), 0)
+                text = output.getvalue()
+                self.assertIn("权限补充引导链接（模拟生成，未打开、未授权；仅企业内部应用）", text)
+                self.assertIn("https://open-dev.dingtalk.com/page/scope?" + expected_query, text)
+                self.assertNotIn("client_secret", text)
+                self.assertNotIn("device_code", text)
+                for private in (SECRET, "offline-secret", "offline-device"):
+                    self.assertNotIn(private, text)
+
+    def test_run_scope_hint_does_not_build_or_open_link(self):
+        import example
+        credentials = Credentials("private-id", SECRET, "STREAM", DEVICE_CODE)
+        with patch("example.build_scope_grant_link") as build, \
+                patch("example.register_app", return_value=credentials), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(example.main(["--run", "--source", "live-source"]), 0)
+        build.assert_not_called()
+        text = output.getvalue()
+        self.assertIn("如需补充权限", text)
+        self.assertIn("未生成、未打开链接，也未授权", text)
+        self.assertNotIn("https://open-dev.dingtalk.com/page/scope", text)
+        self.assertNotIn("private-id", text)
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn(DEVICE_CODE, text)
+
     def test_mock_robot_name_printed_and_labelled_without_credentials(self):
         import example
         with contextlib.redirect_stdout(io.StringIO()) as output:
@@ -1060,7 +1275,7 @@ class ExampleTests(unittest.TestCase):
         self.assertIn("机器人名称：灵跃（模拟数据）", text)
         self.assertIn("注册完成", text)
         self.assertIn("状态：SUCCESS", text)
-        for private in (SECRET, "offline-secret", "offline-client", "offline-device", "settings", "defaultRobotName"):
+        for private in (SECRET, "offline-secret", "offline-device", "settings", "defaultRobotName"):
             self.assertNotIn(private, text)
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(example.main(["--mock"]), 0)
@@ -1114,7 +1329,7 @@ class ExampleTests(unittest.TestCase):
         self.assertIn("自定义欢迎语：你好（模拟数据，未发送）", text)
         self.assertIn("再次 poll 查询当前名称：当前机器人名称：灵跃（已改名）（模拟数据，非服务端返回）", text)
         self.assertIn("状态：SUCCESS", text)
-        for private in (SECRET, "offline-secret", "offline-client", "offline-device", "offline-agent",
+        for private in (SECRET, "offline-secret", "offline-device", "offline-agent",
                         "offline-robot", "offline-unified", "settings", "defaultRobotName"):
             self.assertNotIn(private, text)
 

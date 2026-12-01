@@ -14,7 +14,7 @@ import ssl
 import threading
 import time
 from typing import Callable, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 BASE_URL = "https://oapi.dingtalk.com"
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -48,6 +48,8 @@ class Credentials:
     robot_code: str | None = None
     unified_app_id: str | None = None
     robot_name: str | None = None  # effective published name returned by poll; not a secret
+    user_id: str | None = None  # staffId of the user who completed authorization
+    corp_id: str | None = None  # corpId of the organization that owns the app
 
     def __repr__(self) -> str:
         return "Credentials(<redacted>)"
@@ -245,6 +247,16 @@ class HTTPSJSONTransport:
         return outcome["response"]
 
 
+def build_scope_grant_link(client_id: str, source: str | None = None) -> str:
+    """Build a guidance link only; never opens it or changes application scopes."""
+    if not _nonempty(client_id) or (source is not None and not isinstance(source, str)):
+        raise RegistrationError("INVALID_OPTIONS", "validate")
+    parameters = [("clientId", client_id.strip())]
+    if source is not None:
+        parameters.append(("source", source))
+    return "https://open-dev.dingtalk.com/page/scope?" + urlencode(parameters)
+
+
 def _sync_callable(value) -> bool:
     return (callable(value)
             and not inspect.iscoroutinefunction(value)
@@ -429,6 +441,7 @@ def register_app(
     robot_name: str | None = None,
     welcome_message: str | None = None,
     on_status: Callable[[str], None] | None = None,
+    on_scope_grant_ready: Callable[[dict], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 2 * 60 * 60,
     request_timeout: float = 15.0,
@@ -453,9 +466,13 @@ def register_app(
     published or approved. It is independent of robot_name and never goes into
     settings. Credentials.device_code is the session secret; while it is valid,
     fetch_robot_name can re-poll the finished session with it.
+
+    on_scope_grant_ready receives only a scope-page URL, the successful client_id
+    and a non-blank registration source (when provided). It grants no permissions.
     """
     if (not _sync_callable(on_qr_code)
             or (on_status is not None and not _sync_callable(on_status))
+            or (on_scope_grant_ready is not None and not _sync_callable(on_scope_grant_ready))
             or not isinstance(mode, str) or mode not in ("STREAM", "HTTPS")
             or (mode == "STREAM" and outgoing_url is not None)
             or (mode == "HTTPS" and not _https_url(outgoing_url))
@@ -532,22 +549,28 @@ def register_app(
             if not all(_nonempty(poll.get(k)) for k in ("client_id", "client_secret")):
                 raise RegistrationError("PROTOCOL_ERROR", "poll")
             if (any(k in poll and not isinstance(poll[k], str) for k in ("agent_id", "robot_code", "unified_app_id"))
-                    or ("robot_name" in poll and poll["robot_name"] is not None
-                        and not isinstance(poll["robot_name"], str))):
+                    or any(k in poll and poll[k] is not None and not isinstance(poll[k], str)
+                           for k in ("robot_name", "user_id", "corp_id"))):
                 raise RegistrationError("PROTOCOL_ERROR", "poll")
             returned_mode = poll.get("mode", "STREAM" if mode == "STREAM" else None)
             if returned_mode != mode:
                 raise RegistrationError("PROTOCOL_ERROR", "poll")
-            # Only SUCCESS may expose robot_name; it is never read from other states
-            # and never derived from the requested defaultRobotName.
+            # Only SUCCESS may expose these optional fields; never derive them
+            # from the requested defaultRobotName or any other response field.
             credentials = Credentials(poll["client_id"], poll["client_secret"], returned_mode,
                                       begin["device_code"], poll.get("agent_id"), poll.get("robot_code"),
-                                      poll.get("unified_app_id"), _nonblank(poll.get("robot_name")))
+                                      poll.get("unified_app_id"), _nonblank(poll.get("robot_name")),
+                                      poll.get("user_id"), poll.get("corp_id"))
         if status != previous and on_status is not None:
             _notify(on_status, status, cancel_event, deadline, clock)
         previous = status
         _check(cancel_event, deadline, clock, "poll")
         if status == "SUCCESS":
+            if on_scope_grant_ready is not None and _nonempty(source):
+                scope_grant = {"client_id": credentials.client_id,
+                               "url": build_scope_grant_link(credentials.client_id, source),
+                               "source": source}
+                _notify(on_scope_grant_ready, scope_grant, cancel_event, deadline, clock)
             return credentials
         if status in ("FAIL", "EXPIRED"):
             raise RegistrationError("REGISTRATION_FAILED" if status == "FAIL" else "SESSION_EXPIRED", "poll")
